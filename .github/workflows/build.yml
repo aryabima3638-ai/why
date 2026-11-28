@@ -1,0 +1,319 @@
+name: Flutter Build
+run-name: "Build ${{ inputs.job_id }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "ID job dari bot"
+        required: true
+        type: string
+      target:
+        description: "apk atau web"
+        required: true
+        default: apk
+        type: choice
+        options: [apk, web]
+      mode:
+        description: "release atau debug (khusus apk)"
+        required: true
+        default: release
+        type: choice
+        options: [release, debug]
+      flutter_version:
+        description: "Versi Flutter tunggal (mis. 3.38.x) atau latest"
+        required: false
+        default: "3.38.x"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ inputs.job_id }}
+  cancel-in-progress: true
+
+env:
+  JOB_ID: ${{ inputs.job_id }}
+  TARGET: ${{ inputs.target }}
+  MODE: ${{ inputs.mode }}
+  GH_TOKEN: ${{ github.token }}
+  FLUTTER_SUPPRESS_ANALYTICS: "true"
+  CI: "true"
+  PUB_ENVIRONMENT: bot_build
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build ${{ inputs.target }} ${{ inputs.mode }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: "🧹 Siapkan runner"
+        run: |
+          AV=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
+          if [ "${AV:-99}" -lt 20 ]; then sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY/CodeQL" || true; fi
+          mkdir -p "$RUNNER_TEMP/w"
+          : > "$RUNNER_TEMP/w/build.log"
+          echo "LOG=$RUNNER_TEMP/w/build.log" >> "$GITHUB_ENV"
+          echo "WK=$(date +%G-%V)" >> "$GITHUB_ENV"
+          df -h / | tail -1
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.gradle/native
+            ~/.android/build-cache
+            ~/.pub-cache
+          key: gradle-pub-${{ runner.os }}-${{ env.WK }}
+          restore-keys: |
+            gradle-pub-${{ runner.os }}-
+
+      - name: "📥 Unduh project"
+        run: |
+          {
+            cd "$RUNNER_TEMP/w"
+            gh release download "job-$JOB_ID" --repo "$GITHUB_REPOSITORY" --pattern project.zip --dir .
+            ls -lh project.zip
+          } 2>&1 | tee -a "$LOG"
+
+      - name: "📦 Ekstrak ZIP"
+        run: |
+          {
+            cd "$RUNNER_TEMP/w"
+            mkdir -p src
+            unzip -q -o project.zip -d src || [ $? -eq 1 ]
+            rm -f project.zip
+            rm -rf src/__MACOSX
+            find src -name '.DS_Store' -delete 2>/dev/null || true
+
+            # cari project Flutter (aman untuk nama folder berspasi): utamakan sdk: flutter + folder android/web
+            PUB=""; BEST=""; FIRST=""
+            while IFS= read -r f; do
+              [ -z "$FIRST" ] && FIRST="$f"
+              if grep -qE 'sdk:[[:space:]]*flutter' "$f"; then
+                d=$(dirname "$f")
+                if [ -d "$d/android" ] || [ -d "$d/web" ]; then PUB="$f"; break; fi
+                [ -z "$BEST" ] && BEST="$f"
+              fi
+            done < <(find src -name pubspec.yaml -not -path '*/.dart_tool/*' -not -path '*/ephemeral/*' -not -path '*/example/*' -not -path '*/.symlinks/*' -not -path '*/node_modules/*' -not -path '*/.pub-cache/*' -not -path '*/build/*' -printf '%d %p\n' | sort -n | cut -d' ' -f2-)
+            [ -z "$PUB" ] && PUB="$BEST"
+            [ -z "$PUB" ] && PUB="$FIRST"
+            if [ -z "$PUB" ]; then
+              echo "ERROR: pubspec.yaml tidak ditemukan di dalam ZIP. Isi ZIP (3 level):"
+              find src -maxdepth 3 | head -60
+              exit 1
+            fi
+
+            # pindahkan isi folder project ke base (buang folder pembungkus ZIP)
+            SRC_DIR=$(dirname "$PUB")
+            APP="$RUNNER_TEMP/w/app"
+            rm -rf "$APP"
+            mv "$SRC_DIR" "$APP"
+            rm -rf "$RUNNER_TEMP/w/src"
+            # symlink bawaan Flutter (ephemeral/.plugin_symlinks, .symlinks) dibuang; symlink lain yang keluar dari project juga
+            find "$APP" -type l \( -path '*/ephemeral/*' -o -path '*/.plugin_symlinks/*' -o -path '*/.symlinks/*' \) -delete 2>/dev/null || true
+            while IFS= read -r l; do
+              T=$(readlink -f "$l" 2>/dev/null || true)
+              case "$T" in "$APP"/*) ;; *) rm -f "$l" ;; esac
+            done < <(find "$APP" -type l)
+            echo "PROJECT_DIR=$APP" >> "$GITHUB_ENV"
+            echo "Folder project di ZIP: ${SRC_DIR#src} -> dipindah ke base: $APP"
+            ls "$APP" | head -30
+          } 2>&1 | tee -a "$LOG"
+
+      - name: "🧰 Siapkan project (aset, signing, minSdk, Gradle)"
+        run: |
+          {
+            cd "$PROJECT_DIR"
+            # aset yang dideklarasi di pubspec tetapi tidak ada -> dibuat kosong supaya build tidak gagal
+            awk '/^flutter:/{f=1;next} f&&/^[^ #]/{f=0} f' pubspec.yaml | grep -E '^[[:space:]]+-[[:space:]]+[^ ]' | sed -E 's/^[[:space:]]+-[[:space:]]+//; s/[[:space:]]+#.*//' | tr -d "\"'" | while read -r A; do
+              case "$A" in
+                */) [ -d "$A" ] || { mkdir -p "$A"; touch "$A/.gitkeep"; echo "WARN: folder aset $A tidak ada, dibuat kosong"; } ;;
+                *.*) [ -e "$A" ] || { mkdir -p "$(dirname "$A")"; touch "$A"; echo "WARN: aset $A tidak ada di ZIP, dibuat kosong"; } ;;
+              esac
+            done
+            rm -rf build .dart_tool android/.gradle android/app/build ios/Pods 2>/dev/null || true
+
+            # key.properties dirujuk tetapi tidak ada -> keystore sementara
+            if grep -qs 'key.properties' android/app/build.gradle android/app/build.gradle.kts && [ ! -f android/key.properties ]; then
+              keytool -genkeypair -keystore /tmp/upload.jks -storepass android -keypass android -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Build" > /dev/null 2>&1 || true
+              printf 'storePassword=android\nkeyPassword=android\nkeyAlias=key\nstoreFile=/tmp/upload.jks\n' > android/key.properties
+              echo "NOTICE: key.properties tidak ada, dibuat otomatis (keystore sementara)"
+            fi
+
+            # opsi gradle.properties usang
+            if [ -f android/gradle.properties ]; then
+              sed -i -E '/^[[:space:]]*android[.](enableDexingArtifactTransform([.]desugaring)?|enableD8([.]desugaring)?|enableR8|useDeprecatedNdk|enableUnitTestBinaryResources|enableBuildCache|enableAapt2|enableSeparateAnnotationProcessing)[[:space:]]*=/d' android/gradle.properties
+            fi
+
+            # minSdk minimal 24
+            cat > /tmp/fixminsdk.py <<'PY'
+          import re, glob, os
+          t = int(os.environ['MS'])
+          files = glob.glob('android/app/build.gradle') + glob.glob('android/app/build.gradle.kts')
+          rx = re.compile(r'(minSdk(?:Version)?)(\s*=?\s*)(\d+|flutter\.minSdkVersion)')
+          def fix(m):
+              v = m.group(3)
+              if v.isdigit() and int(v) >= t:
+                  return m.group(0)
+              return m.group(1) + m.group(2) + str(t)
+          for f in files:
+              src = open(f, encoding='utf-8').read()
+              out = rx.sub(fix, src)
+              if out != src:
+                  open(f, 'w', encoding='utf-8').write(out)
+                  print('minSdk dinaikkan ke', t, 'di', f)
+          PY
+            MS=24 python3 /tmp/fixminsdk.py
+
+            # optimasi Gradle
+            mkdir -p ~/.gradle/init.d
+            {
+              echo 'org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g'
+              echo 'org.gradle.parallel=true'
+              echo 'org.gradle.caching=true'
+              echo 'org.gradle.configureondemand=true'
+              echo 'org.gradle.vfs.watch=false'
+              echo 'kotlin.compiler.execution.strategy=in-process'
+              echo 'android.enableJetifier=false'
+            } >> ~/.gradle/gradle.properties
+            echo 'allprojects { tasks.configureEach { t -> if (t.name.startsWith("lintVital") || t.name.startsWith("lintAnalyze") || t.name.startsWith("lintReport")) { t.enabled = false } } }' > ~/.gradle/init.d/skiplint.gradle
+          } 2>&1 | tee -a "$LOG"
+
+      - name: "📝 Skrip build (retry pintar)"
+        run: |
+          cat > "$RUNNER_TEMP/w/try.sh" <<'SH'
+          #!/usr/bin/env bash
+          # Satu percobaan build dengan Flutter yang sedang terpasang. Selalu exit 0;
+          # hasil lewat BUILD_OK di $GITHUB_ENV.
+          set +e
+          cd "$PROJECT_DIR" || exit 0
+          LOGF="/tmp/build-$1.log"
+          rm -rf .dart_tool build
+          flutter --version
+
+          mk() {
+            echo "NOTICE: folder $1 tidak ada, dibuat otomatis (flutter create)"
+            cp pubspec.yaml /tmp/pubspec.keep; [ -d lib ] && cp -r lib /tmp/lib.keep
+            flutter create . --platforms="$1" --project-name "$(grep -m1 '^name:' pubspec.yaml | awk '{print $2}' | tr -cd 'a-z0-9_')" --org com.base > /tmp/create.log 2>&1 || tail -5 /tmp/create.log
+            cp /tmp/pubspec.keep pubspec.yaml; [ -d /tmp/lib.keep ] && { rm -rf lib; cp -r /tmp/lib.keep lib; }
+          }
+          [ "$TARGET" = "apk" ] && [ ! -d android ] && mk android
+          [ "$TARGET" = "web" ] && [ ! -d web ] && mk web
+
+          if [ "$TARGET" = "web" ]; then
+            BUILD="flutter build web --no-pub --release"
+          elif [ "$MODE" = "debug" ]; then
+            BUILD="flutter build apk --no-pub --debug --target-platform android-arm64"
+          else
+            BUILD="flutter build apk --no-pub --release --target-platform android-arm64 --split-debug-info=/tmp/dbg"
+          fi
+
+          for t in 1 2 3; do
+            flutter pub get 2>&1 | tee "$LOGF"
+            RC=${PIPESTATUS[0]}
+            [ "$RC" -eq 0 ] && break
+            grep -Eiq 'version solving|requires|incompatible|resolve' "$LOGF" && ! grep -Eiq 'timed out|connection|socket|HandshakeException|5[0-9][0-9]' "$LOGF" && break
+            echo "WARN: pub get gagal, coba lagi ($t/3)"; sleep 4
+          done
+
+          NT=0
+          if [ "$RC" -eq 0 ]; then
+            for n in 1 2 3 4 5; do
+              $BUILD 2>&1 | tee "$LOGF"
+              RC=${PIPESTATUS[0]}
+              [ "$RC" -eq 0 ] && break
+              if [ "$NT" -lt 2 ] && grep -Eiq 'Could not (resolve|GET|HEAD|download)|Connection (reset|refused)|Read timed out|Connect timed out|Premature end|Received fatal alert|HTTP (5[0-9][0-9])|Unexpected end of stream|Remote host terminated' "$LOGF"; then
+                NT=$((NT+1)); echo "WARN: gangguan jaringan saat build, mengulang ($NT/2)"; sleep 5; continue
+              fi
+              if [ "$TARGET" = "apk" ] && ! echo "$BUILD" | grep -q -- '--no-shrink' && echo "$BUILD" | grep -q -- '--release' && grep -Eiq 'R8|minifyReleaseWithR8|Missing classes|proguard|shrinkReleaseRes|missing_rules' "$LOGF"; then
+                BUILD="$BUILD --no-shrink"; echo "NOTICE: shrink (R8) gagal, mengulang tanpa shrink"; continue
+              fi
+              if [ "$TARGET" = "apk" ] && ! echo "$BUILD" | grep -q 'skip-build-dependency' && grep -q "minimum supported version" "$LOGF"; then
+                BUILD="$BUILD --android-skip-build-dependency-validation"; echo "NOTICE: lewati validasi versi Gradle lalu build diulang"; continue
+              fi
+              M=$(grep -o "cannot be smaller than version [0-9]*" "$LOGF" | head -1 | grep -o '[0-9]*$')
+              [ -z "$M" ] && break
+              echo "NOTICE: minSdk dinaikkan ke $M lalu build diulang"
+              MS=$M python3 /tmp/fixminsdk.py
+            done
+          fi
+
+          if [ "$RC" -eq 0 ]; then
+            echo "BUILD_OK=1" >> "$GITHUB_ENV"
+            echo "NOTICE: build sukses dengan Flutter $1"
+          fi
+          exit 0
+          SH
+          chmod +x "$RUNNER_TEMP/w/try.sh"
+
+      - name: "🐦 Setup Flutter"
+        if: inputs.flutter_version != 'latest'
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ inputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - name: "🐦 Setup Flutter (terbaru)"
+        if: inputs.flutter_version == 'latest'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: "🔨 Build"
+        run: bash "$RUNNER_TEMP/w/try.sh" "${{ inputs.flutter_version }}" 2>&1 | tee -a "$LOG"
+
+      - name: "❌ Ringkasan build gagal"
+        if: env.BUILD_OK != '1'
+        run: |
+          {
+            echo "ERROR: Build gagal. Versi Flutter: ${{ inputs.flutter_version }}."
+            for f in /tmp/build-*.log; do
+              [ -f "$f" ] || continue
+              echo "=== $f ==="
+              grep -iE 'error|failed|went wrong|minimum|cannot be smaller' "$f" | tail -30 || true
+            done
+          } 2>&1 | tee -a "$LOG"
+          exit 1
+
+      - name: "📤 Upload hasil"
+        run: |
+          {
+            cd "$PROJECT_DIR"
+            if [ "$TARGET" = "web" ]; then
+              [ -f build/web/_redirects ] || echo '/* /index.html 200' > build/web/_redirects
+              (cd build/web && zip -qr "$RUNNER_TEMP/w/result.zip" .)
+              OUT="$RUNNER_TEMP/w/result.zip"
+            else
+              SRC=$(ls build/app/outputs/flutter-apk/*.apk 2>/dev/null | head -n1 || true)
+              if [ -z "$SRC" ]; then echo "ERROR: APK tidak ditemukan di build/app/outputs/flutter-apk"; exit 1; fi
+              cp "$SRC" "$RUNNER_TEMP/w/result.apk"
+              OUT="$RUNNER_TEMP/w/result.apk"
+            fi
+            if [ ! -s "$OUT" ]; then echo "ERROR: hasil build kosong"; exit 1; fi
+            ls -lh "$OUT"
+            gh release upload "job-$JOB_ID" "$OUT" --repo "$GITHUB_REPOSITORY" --clobber
+          } 2>&1 | tee -a "$LOG"
+
+      - name: "🧾 Upload log"
+        if: always()
+        continue-on-error: true
+        run: |
+          cd "$RUNNER_TEMP/w" 2>/dev/null || exit 0
+          [ -f build.log ] || exit 0
+          tail -n 4000 build.log > log.txt
+          sed -i "s#${GH_TOKEN}#***#g" log.txt
+          gh release upload "job-$JOB_ID" log.txt --repo "$GITHUB_REPOSITORY" --clobber
